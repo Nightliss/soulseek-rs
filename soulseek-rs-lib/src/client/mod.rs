@@ -265,7 +265,11 @@ fn path_carries_excluded_phrase(path: &str, excluded: &[String]) -> bool {
         .any(|phrase| !phrase.is_empty() && lowered.contains(phrase))
 }
 
-pub(crate) fn scan_shares(dirs: &[String], excluded: &[String]) -> Shares {
+pub(crate) fn scan_shares(
+    dirs: &[String],
+    excluded: &[String],
+    excluded_prefixes: &[String],
+) -> Shares {
     let paths = |list: &[String]| -> Vec<std::path::PathBuf> {
         list.iter()
             .filter(|dir| !dir.trim().is_empty())
@@ -276,7 +280,11 @@ pub(crate) fn scan_shares(dirs: &[String], excluded: &[String]) -> Shares {
     if roots.is_empty() {
         return Shares::empty();
     }
-    let shares = Shares::scan_many_excluding(&roots, &paths(excluded));
+    let shares = Shares::scan_many_excluding(
+        &roots,
+        &paths(excluded),
+        excluded_prefixes,
+    );
     info!(
         "Sharing {} files in {} folders from {} directories",
         shares.file_count(),
@@ -299,6 +307,9 @@ pub struct ClientSettings {
     /// Absolute paths left out of the share index: each one and everything
     /// below it is never listed, searchable or served.
     pub excluded_directories: Vec<String>,
+    /// A directory below a share root whose own name starts with one of these
+    /// is left out like `excluded_directories`; case-sensitive, empty entries ignored.
+    pub excluded_dir_prefixes: Vec<String>,
     /// Whether to serve children in the distributed search network: peers
     /// hang from us with a `D` connection and we pass every search we receive
     /// down to them. Off by default — it costs a socket and the network's
@@ -337,6 +348,7 @@ impl Default for ClientSettings {
             listen_port: DEFAULT_LISTEN_PORT,
             shared_directories: Vec::new(),
             excluded_directories: Vec::new(),
+            excluded_dir_prefixes: Vec::new(),
             accept_children: false,
             version: ClientVersion::default(),
         }
@@ -772,6 +784,7 @@ pub struct Client {
     version: ClientVersion,
     shared_directories: Vec<String>,
     excluded_directories: Vec<String>,
+    excluded_dir_prefixes: Vec<String>,
     server_handle: Option<ActorHandle<ServerMessage>>,
     context: Arc<RwLock<ClientContext>>,
     session: SessionWatch,
@@ -814,6 +827,7 @@ impl Client {
             version: settings.version,
             shared_directories: settings.shared_directories,
             excluded_directories: settings.excluded_directories,
+            excluded_dir_prefixes: settings.excluded_dir_prefixes,
             server_handle: None,
             session: SessionWatch::default(),
             listener_stopped: Arc::new(AtomicBool::new(false)),
@@ -959,7 +973,11 @@ impl Client {
     /// # Errors
     /// Returns [`SoulseekRs::NotConnected`] if the client is not connected.
     pub fn set_shared_directories(&self, dirs: Vec<String>) -> Result<()> {
-        let shares = scan_shares(&dirs, &self.excluded_directories);
+        let shares = scan_shares(
+            &dirs,
+            &self.excluded_directories,
+            &self.excluded_dir_prefixes,
+        );
         let folder_count = shares.folder_count();
         let file_count = shares.file_count();
         {
