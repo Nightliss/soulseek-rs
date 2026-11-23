@@ -1041,6 +1041,7 @@ fn main() {
         shared_directories: vec![share_dir.display().to_string()],
         accept_children: false,
         version: ClientVersion::default(),
+        ..Default::default()
     });
     drop(reserved);
     client.connect().expect("client connect");
