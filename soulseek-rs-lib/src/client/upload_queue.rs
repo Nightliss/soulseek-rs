@@ -995,6 +995,19 @@ mod context_tests {
     }
 
     #[test]
+    fn zero_slots_never_dequeue_and_raising_them_does() {
+        let (mut ctx, mut token) = context(0);
+        ask(&mut ctx, "a", "f.mp3");
+
+        assert!(offered(&mut ctx, &mut token).is_empty());
+        assert!(!ctx.has_free_upload_slot());
+        assert_eq!(ctx.place_in_queue("a", "f.mp3"), Some(1));
+
+        ctx.upload_slots = 1;
+        assert_eq!(offered(&mut ctx, &mut token), ["a"]);
+    }
+
+    #[test]
     fn a_fresh_context_starts_with_the_default_cap() {
         assert_eq!(ClientContext::new().upload_slots, DEFAULT_UPLOAD_SLOTS);
     }
