@@ -7,7 +7,7 @@ use std::path::Path;
 
 use std::io::{Read, Seek, SeekFrom};
 
-const BITRATE: u32 = 0;
+pub(super) const BITRATE: u32 = 0;
 const DURATION: u32 = 1;
 const VBR: u32 = 2;
 const SAMPLE_RATE: u32 = 4;

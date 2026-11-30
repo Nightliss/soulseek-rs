@@ -36,6 +36,7 @@ pub use client::{CancelHandle, Client, ClientSettings};
 pub use error::{Result, SoulseekRs};
 pub use message::peer::{SharedDirectory, SharedFileEntry};
 pub use peer::{ConnectionType, ParseConnectionTypeError};
+pub use shares::{ShareCache, ShareCacheEntry};
 pub use types::{
     ClientVersion, DownloadStatus, File, Recommendation, RoomEvent, RoomInfo,
     RoomTicker, Search, SearchResult, SessionLoss, SimilarUser, Transfer,

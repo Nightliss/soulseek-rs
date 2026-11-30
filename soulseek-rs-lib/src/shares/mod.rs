@@ -26,9 +26,30 @@ pub struct SharedFile {
     /// The real filesystem path used to serve the bytes.
     pub real_path: PathBuf,
     pub size: u64,
+    modified_ns: i64,
     /// `(code, value)` audio attributes read from the file's headers: bitrate,
     /// duration, VBR, sample rate, bit depth, as far as the format gives them.
     pub attributes: Vec<(u32, u32)>,
+}
+
+/// What a previous scan learned about one file. A later scan reuses
+/// `attributes` instead of reading the file's headers while `size` and
+/// `modified_ns` (nanoseconds since the Unix epoch) still match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareCacheEntry {
+    pub real_path: PathBuf,
+    pub size: u64,
+    pub modified_ns: i64,
+    pub attributes: Vec<(u32, u32)>,
+}
+
+/// Where a host keeps [`ShareCacheEntry`] rows between runs. Called from the
+/// client's connect thread, so it may block.
+pub trait ShareCache: std::fmt::Debug + Send + Sync {
+    /// The entries saved by the last scan; empty when none can be read.
+    fn load(&self) -> Vec<ShareCacheEntry>;
+    /// Replaces the saved entries with those of the scan that just finished.
+    fn save(&self, entries: &[ShareCacheEntry]);
 }
 
 /// A read-only snapshot of the shared files, cheap to clone behind an `Arc`.
@@ -78,6 +99,23 @@ impl Shares {
         excluded: &[PathBuf],
         excluded_prefixes: &[String],
     ) -> Self {
+        Self::scan_many_cached(roots, excluded, excluded_prefixes, Vec::new())
+    }
+
+    /// Like [`Shares::scan_many_excluding`], but a file matching a `cached`
+    /// entry by path, size and modification time keeps the entry's attributes
+    /// without its headers being read.
+    #[must_use]
+    pub fn scan_many_cached(
+        roots: &[PathBuf],
+        excluded: &[PathBuf],
+        excluded_prefixes: &[String],
+        cached: Vec<ShareCacheEntry>,
+    ) -> Self {
+        let cached: HashMap<PathBuf, ShareCacheEntry> = cached
+            .into_iter()
+            .map(|entry| (entry.real_path.clone(), entry))
+            .collect();
         let mut files = Vec::new();
         let mut folder_count = 0;
         let mut name_uses: HashMap<String, u32> = HashMap::new();
@@ -103,12 +141,27 @@ impl Shares {
                 &name,
                 excluded,
                 excluded_prefixes,
+                &cached,
                 &mut files,
                 &mut folder_count,
             );
         }
 
         Self::from_files(files, folder_count)
+    }
+
+    /// One entry per file, to hand to the next scan.
+    #[must_use]
+    pub fn cache_entries(&self) -> Vec<ShareCacheEntry> {
+        self.files
+            .iter()
+            .map(|file| ShareCacheEntry {
+                real_path: file.real_path.clone(),
+                size: file.size,
+                modified_ns: file.modified_ns,
+                attributes: file.attributes.clone(),
+            })
+            .collect()
     }
 
     fn from_files(files: Vec<SharedFile>, folder_count: usize) -> Self {
@@ -221,6 +274,7 @@ fn scan_root(
     root_name: &str,
     excluded: &[PathBuf],
     excluded_prefixes: &[String],
+    cached: &HashMap<PathBuf, ShareCacheEntry>,
     files: &mut Vec<SharedFile>,
     folder_count: &mut usize,
 ) {
@@ -258,18 +312,40 @@ fn scan_root(
                     continue;
                 }
                 let virtual_path = virtual_path_for(root_name, root, &path);
+                let size = meta.len();
+                let modified_ns = modified_ns(&meta);
+                let attributes = match cached.get(&path) {
+                    Some(hit)
+                        if hit.size == size
+                            && hit.modified_ns == modified_ns =>
+                    {
+                        hit.attributes.clone()
+                    }
+                    _ => audio::probe(&path),
+                };
                 files.push(SharedFile {
                     search_key: virtual_path.to_lowercase(),
                     virtual_path,
-                    attributes: audio::probe(&path),
+                    attributes,
                     real_path: path,
-                    size: meta.len(),
+                    size,
+                    modified_ns,
                 });
                 folders_with_files.insert(dir.clone());
             }
         }
     }
     *folder_count += folders_with_files.len();
+}
+
+fn modified_ns(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|modified| {
+            modified.duration_since(std::time::UNIX_EPOCH).ok()
+        })
+        .and_then(|since_epoch| i64::try_from(since_epoch.as_nanos()).ok())
+        .unwrap_or_default()
 }
 
 /// Build the peer-facing virtual path for `path` under `root`: the root's own
@@ -286,14 +362,21 @@ fn virtual_path_for(root_name: &str, root: &Path, path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::Shares;
+    use super::audio::BITRATE;
+
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
 
     fn temp_tree() -> std::path::PathBuf {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir()
-            .join(format!("soulseek-shares-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = temp_root(&format!("soulseek-shares-{n}"));
         std::fs::create_dir_all(root.join("album")).unwrap();
         std::fs::write(root.join("top.mp3"), b"aaaa").unwrap();
         std::fs::write(root.join("album").join("song one.flac"), b"bbbbbb")
@@ -305,10 +388,7 @@ mod tests {
 
     #[test]
     fn a_scanned_mp3_carries_its_bitrate() {
-        let root = std::env::temp_dir()
-            .join(format!("soulseek-shares-audio-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
+        let root = temp_root("soulseek-shares-audio");
         // 100 frames at 128 kbps is 2.6 seconds.
         std::fs::write(
             root.join("track.mp3"),
@@ -325,7 +405,7 @@ mod tests {
                     .as_str(),
             )
             .unwrap();
-        assert!(track.attributes.contains(&(0, 128)));
+        assert!(track.attributes.contains(&(BITRATE, 128)));
         assert!(track.attributes.contains(&(1, 2)));
         let cover = shares
             .files()
@@ -481,9 +561,7 @@ mod tests {
 
     #[test]
     fn a_mixed_case_path_matches_a_lowercase_query() {
-        let root = std::env::temp_dir()
-            .join(format!("soulseek-shares-case-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = temp_root("soulseek-shares-case");
         std::fs::create_dir_all(root.join("Live Set")).unwrap();
         std::fs::write(root.join("Live Set").join("Opening TRACK.flac"), b"x")
             .unwrap();
@@ -552,6 +630,37 @@ mod tests {
             root.clone(),
         ]);
         assert_eq!(shares.file_count(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_scan_reads_headers_only_of_files_that_changed() {
+        let root = temp_root("soulseek-shares-cache");
+        let track = root.join("track.mp3");
+        std::fs::write(&track, super::audio::tests::cbr_mp3(100)).unwrap();
+        let roots = [root.clone()];
+        let from_header = (BITRATE, 128);
+        let from_cache = (BITRATE, 999);
+
+        let first = Shares::scan_many(&roots);
+        let mut cached = first.cache_entries();
+        assert_eq!(cached.len(), 1);
+        assert!(cached[0].attributes.contains(&from_header));
+
+        cached[0].attributes = vec![from_cache];
+        let reused = Shares::scan_many_cached(&roots, &[], &[], cached.clone());
+        assert_eq!(reused.files()[0].attributes, [from_cache]);
+
+        let mut stale_mtime = cached.clone();
+        stale_mtime[0].modified_ns += 1;
+        let reread = Shares::scan_many_cached(&roots, &[], &[], stale_mtime);
+        assert!(reread.files()[0].attributes.contains(&from_header));
+
+        let mut stale_size = cached;
+        stale_size[0].size += 1;
+        let reread = Shares::scan_many_cached(&roots, &[], &[], stale_size);
+        assert!(reread.files()[0].attributes.contains(&from_header));
+
         let _ = std::fs::remove_dir_all(root);
     }
 

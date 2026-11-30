@@ -73,6 +73,7 @@ impl Client {
             &self.shared_directories,
             &self.excluded_directories,
             &self.excluded_dir_prefixes,
+            self.share_cache.as_ref().map(|c| &***c),
         ));
         let shared_folder_count = shares.folder_count();
         let shared_file_count = shares.file_count();

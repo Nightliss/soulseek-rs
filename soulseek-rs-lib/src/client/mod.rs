@@ -16,7 +16,7 @@ use crate::{
     error::{Result, SoulseekRs},
     message::peer::{FileEntry, SharedDirectory, build_file_search_response},
     peer::{ConnectionType, DownloadPeer, Peer, PeerMessage, listen::Listen},
-    shares::Shares,
+    shares::{ShareCache, Shares},
     types::{Download, Search, SearchResult},
     utils::lock::{MutexExt, RwLockExt},
 };
@@ -269,6 +269,7 @@ pub(crate) fn scan_shares(
     dirs: &[String],
     excluded: &[String],
     excluded_prefixes: &[String],
+    cache: Option<&dyn ShareCache>,
 ) -> Shares {
     let paths = |list: &[String]| -> Vec<std::path::PathBuf> {
         list.iter()
@@ -280,11 +281,15 @@ pub(crate) fn scan_shares(
     if roots.is_empty() {
         return Shares::empty();
     }
-    let shares = Shares::scan_many_excluding(
+    let shares = Shares::scan_many_cached(
         &roots,
         &paths(excluded),
         excluded_prefixes,
+        cache.map(ShareCache::load).unwrap_or_default(),
     );
+    if let Some(cache) = cache {
+        cache.save(&shares.cache_entries());
+    }
     info!(
         "Sharing {} files in {} folders from {} directories",
         shares.file_count(),
@@ -310,6 +315,9 @@ pub struct ClientSettings {
     /// A directory below a share root whose own name starts with one of these
     /// is left out like `excluded_directories`; case-sensitive, empty entries ignored.
     pub excluded_dir_prefixes: Vec<String>,
+    /// Lets a scan skip reading the headers of files unchanged since the
+    /// last one; `None` reads every file on every scan.
+    pub share_cache: Option<Arc<dyn ShareCache>>,
     /// Whether to serve children in the distributed search network: peers
     /// hang from us with a `D` connection and we pass every search we receive
     /// down to them. Off by default — it costs a socket and the network's
@@ -349,6 +357,7 @@ impl Default for ClientSettings {
             shared_directories: Vec::new(),
             excluded_directories: Vec::new(),
             excluded_dir_prefixes: Vec::new(),
+            share_cache: None,
             accept_children: false,
             version: ClientVersion::default(),
         }
@@ -785,6 +794,7 @@ pub struct Client {
     shared_directories: Vec<String>,
     excluded_directories: Vec<String>,
     excluded_dir_prefixes: Vec<String>,
+    share_cache: Option<std::panic::AssertUnwindSafe<Arc<dyn ShareCache>>>,
     server_handle: Option<ActorHandle<ServerMessage>>,
     context: Arc<RwLock<ClientContext>>,
     session: SessionWatch,
@@ -828,6 +838,7 @@ impl Client {
             shared_directories: settings.shared_directories,
             excluded_directories: settings.excluded_directories,
             excluded_dir_prefixes: settings.excluded_dir_prefixes,
+            share_cache: settings.share_cache.map(std::panic::AssertUnwindSafe),
             server_handle: None,
             session: SessionWatch::default(),
             listener_stopped: Arc::new(AtomicBool::new(false)),
@@ -977,6 +988,7 @@ impl Client {
             &dirs,
             &self.excluded_directories,
             &self.excluded_dir_prefixes,
+            self.share_cache.as_ref().map(|c| &***c),
         );
         let folder_count = shares.folder_count();
         let file_count = shares.file_count();
