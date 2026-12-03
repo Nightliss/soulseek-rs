@@ -214,6 +214,7 @@ fn upload_record(upload: &UploadInfo) -> UploadRecord {
         UploadStatus::Queued(place) => {
             ("queued", Some(format!("place {place}")))
         }
+        UploadStatus::Offered => ("offered", None),
         UploadStatus::InProgress => ("uploading", None),
         UploadStatus::Completed => ("completed", None),
         UploadStatus::Cancelled => ("cancelled", None),

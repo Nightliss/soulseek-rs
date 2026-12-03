@@ -71,13 +71,10 @@ fn with_deadlines(stream: TcpStream) -> io::Result<TcpStream> {
     // the rest of the session: without deadlines a wedged `read_exact` (or a
     // zero-window `write_all`) holds this thread, the socket, the open file,
     // and — because the upload stays InProgress — an upload slot, forever.
-    // Thirty seconds of total silence is a dead transfer, not a slow one: even
-    // a slow reader drains some buffer within that. The write deadline is
-    // deliberately looser than the download side's 5s: bulk data flows this
-    // way, and a congested but living peer may hold the send buffer full far
-    // longer than a peer draining our tiny control frames ever would.
+    // The write deadline outlasts TCP's exponential retransmit backoff on a
+    // lossy link, which alone can exceed 30s while the peer is still reading.
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(120)))?;
     stream.set_nodelay(true).ok();
     Ok(stream)
 }

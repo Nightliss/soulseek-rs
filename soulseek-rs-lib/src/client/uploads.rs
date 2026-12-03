@@ -425,6 +425,7 @@ impl Client {
         };
         let mut report = None;
         let mut broken = None;
+        let mut outcome = None;
         if let Ok(mut ctx) = context.write_safe()
             && let Some(upload) = ctx.active_uploads.get_mut(&token)
         {
@@ -433,7 +434,23 @@ impl Client {
                 broken =
                     Some((upload.username.clone(), upload.filename.clone()));
             }
+            if matches!(
+                status,
+                UploadStatus::Completed | UploadStatus::Failed(_)
+            ) {
+                outcome = Some((
+                    upload.username.clone(),
+                    matches!(status, UploadStatus::Failed(_)),
+                ));
+            }
             upload.status = status;
+            if let Some((downloader, failed)) = &outcome {
+                ctx.record_upload_outcome(
+                    downloader,
+                    *failed,
+                    std::time::Instant::now(),
+                );
+            }
             if let Some(bytes) = streamed
                 && secs > 0.0
             {

@@ -1374,6 +1374,18 @@
           {
             "properties": {
               "state": {
+                "const": "offered",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "state": {
                 "const": "in_progress",
                 "type": "string"
               }

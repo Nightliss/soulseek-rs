@@ -43,6 +43,12 @@ pub const FINISHED_UPLOADS_KEPT: usize = 200;
 /// whole folder cannot take every slot and starve the rest.
 const MAX_UPLOADS_PER_PEER: usize = 2;
 
+/// Consecutive failed uploads to one peer before its queue stops being served.
+const FAILURES_BEFORE_BACKOFF: u32 = 3;
+
+/// How long a peer that kept failing is passed over.
+const BACKOFF: Duration = Duration::from_mins(5);
+
 /// A queued upload that has just been given a slot, ready to be offered to the
 /// peer that asked for it.
 #[derive(Debug, Clone)]
@@ -206,9 +212,14 @@ impl ClientContext {
     ) -> (Option<PeerRegistry>, Vec<UploadOffer>) {
         let mut offers = Vec::new();
         while self.has_free_upload_slot() {
+            let now = Instant::now();
             let Some(index) = next_to_serve(&self.upload_queue, |job| {
                 self.uploads_in_flight_to(&job.downloader)
                     < MAX_UPLOADS_PER_PEER
+                    && self
+                        .upload_backoff
+                        .get(&job.downloader)
+                        .is_none_or(|&until| now >= until)
             }) else {
                 break;
             };
@@ -312,6 +323,50 @@ impl ClientContext {
             .enumerate()
             .map(|(place, index)| queued_info(&self.upload_queue[index], place))
             .collect()
+    }
+
+    /// Offers holding a slot, as the rows a poll of `uploads()` shows.
+    pub(super) fn offered_uploads(&self) -> Vec<UploadInfo> {
+        let mut tokens: Vec<&u32> = self.uploads.keys().collect();
+        tokens.sort_unstable();
+        tokens
+            .into_iter()
+            .map(|token| {
+                let job = &self.uploads[token];
+                UploadInfo {
+                    username: job.downloader.clone(),
+                    filename: job.virtual_path.clone(),
+                    size: job.size,
+                    bytes_sent: 0,
+                    speed_bytes_per_sec: 0.0,
+                    status: UploadStatus::Offered,
+                }
+            })
+            .collect()
+    }
+
+    /// Count how a served upload to `downloader` ended: a failure toward the
+    /// backoff, a completion clearing the count.
+    pub(super) fn record_upload_outcome(
+        &mut self,
+        downloader: &str,
+        failed: bool,
+        now: Instant,
+    ) {
+        if !failed {
+            self.upload_failures.remove(downloader);
+            return;
+        }
+        let count = self
+            .upload_failures
+            .entry(downloader.to_string())
+            .or_default();
+        *count += 1;
+        if *count >= FAILURES_BEFORE_BACKOFF {
+            self.upload_failures.remove(downloader);
+            self.upload_backoff
+                .insert(downloader.to_string(), now + BACKOFF);
+        }
     }
 
     /// Forget the finished uploads of `filename` to `downloader`. One still
@@ -455,8 +510,8 @@ impl ClientContext {
     /// Drop offers nobody answered within [`OFFER_TIMEOUT`], and accepted ones
     /// that never got as far as streaming within [`ACCEPTED_TIMEOUT`],
     /// recording each as a failed upload so an operator sees why the peer
-    /// never got its file. Returns whether anything was dropped, which is the
-    /// caller's cue to pump again.
+    /// never got its file. Also ends expired peer backoffs. Returns whether
+    /// anything was dropped, which is the caller's cue to pump again.
     pub fn expire_stale_offers(&mut self, now: Instant) -> bool {
         let stale: Vec<(u32, &str)> = self
             .uploads
@@ -474,7 +529,9 @@ impl ClientContext {
         for &(token, reason) in &stale {
             self.close_offer(token, UploadStatus::Failed(reason.to_string()));
         }
-        !stale.is_empty()
+        let backed_off = self.upload_backoff.len();
+        self.upload_backoff.retain(|_, &mut until| now < until);
+        !stale.is_empty() || self.upload_backoff.len() != backed_off
     }
 
     /// The peer turned down the offer for `token`, which frees its slot.
@@ -693,7 +750,10 @@ mod tests {
 /// go untested.
 #[cfg(test)]
 mod context_tests {
-    use super::{ACCEPTED_TIMEOUT, FINISHED_UPLOADS_KEPT, OFFER_TIMEOUT};
+    use super::{
+        ACCEPTED_TIMEOUT, BACKOFF, FAILURES_BEFORE_BACKOFF,
+        FINISHED_UPLOADS_KEPT, OFFER_TIMEOUT,
+    };
     use crate::client::{ActiveUpload, ClientContext, DEFAULT_UPLOAD_SLOTS};
     use crate::types::UploadStatus;
     use std::path::PathBuf;
@@ -1300,5 +1360,83 @@ mod context_tests {
             ctx.take_upload_events().is_empty(),
             "draining twice must not repeat the same events"
         );
+    }
+
+    fn statuses(ctx: &ClientContext) -> Vec<(String, UploadStatus)> {
+        ctx.offered_uploads()
+            .into_iter()
+            .map(|u| (u.username, u.status))
+            .collect()
+    }
+
+    #[test]
+    fn an_offered_upload_is_listed_until_accepted_into_streaming() {
+        let (mut ctx, mut token) = context(2);
+        ask(&mut ctx, "amy", "a.mp3");
+        offered(&mut ctx, &mut token);
+
+        assert_eq!(
+            statuses(&ctx),
+            [("amy".to_string(), UploadStatus::Offered)]
+        );
+        ctx.mark_offer_answered(1);
+        assert_eq!(statuses(&ctx).len(), 1, "accepted still holds the slot");
+
+        start_streaming(&mut ctx, 1);
+        assert!(statuses(&ctx).is_empty());
+    }
+
+    #[test]
+    fn an_expired_offer_leaves_the_list() {
+        let (mut ctx, mut token) = context(2);
+        ask(&mut ctx, "amy", "a.mp3");
+        offered(&mut ctx, &mut token);
+        let later = std::time::Instant::now() + OFFER_TIMEOUT;
+        assert!(ctx.expire_stale_offers(later));
+        assert!(statuses(&ctx).is_empty());
+    }
+
+    fn fail(ctx: &mut ClientContext, user: &str, now: std::time::Instant) {
+        ctx.record_upload_outcome(user, true, now);
+    }
+
+    #[test]
+    fn three_consecutive_failures_back_a_peer_off_until_expiry() {
+        let (mut ctx, mut token) = context(2);
+        let now = std::time::Instant::now();
+        for _ in 0..FAILURES_BEFORE_BACKOFF {
+            fail(&mut ctx, "bad", now);
+        }
+        ask(&mut ctx, "bad", "a.mp3");
+        ask(&mut ctx, "good", "b.mp3");
+
+        assert_eq!(offered(&mut ctx, &mut token), ["good"]);
+        assert_eq!(
+            ctx.upload_queue.len(),
+            1,
+            "the backed-off entry stays queued"
+        );
+
+        assert!(!ctx.expire_stale_offers(now), "not expired yet");
+        assert!(
+            ctx.expire_stale_offers(now + BACKOFF),
+            "expiry asks for a pump"
+        );
+        assert!(ctx.upload_backoff.is_empty(), "expired entries are pruned");
+        assert_eq!(offered(&mut ctx, &mut token), ["bad"]);
+    }
+
+    #[test]
+    fn a_success_resets_the_failure_count() {
+        let (mut ctx, mut token) = context(2);
+        let now = std::time::Instant::now();
+        for _ in 0..FAILURES_BEFORE_BACKOFF - 1 {
+            fail(&mut ctx, "amy", now);
+        }
+        ctx.record_upload_outcome("amy", false, now);
+        fail(&mut ctx, "amy", now);
+
+        ask(&mut ctx, "amy", "a.mp3");
+        assert_eq!(offered(&mut ctx, &mut token), ["amy"]);
     }
 }

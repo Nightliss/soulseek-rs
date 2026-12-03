@@ -250,6 +250,7 @@ pub enum UploadStatusDto {
     Queued {
         place: u32,
     },
+    Offered,
     InProgress,
     Completed,
     Cancelled,
@@ -262,6 +263,7 @@ impl From<&UploadStatus> for UploadStatusDto {
     fn from(status: &UploadStatus) -> Self {
         match status {
             UploadStatus::Queued(place) => Self::Queued { place: *place },
+            UploadStatus::Offered => Self::Offered,
             UploadStatus::InProgress => Self::InProgress,
             UploadStatus::Completed => Self::Completed,
             UploadStatus::Cancelled => Self::Cancelled,
@@ -276,6 +278,7 @@ impl From<UploadStatusDto> for UploadStatus {
     fn from(dto: UploadStatusDto) -> Self {
         match dto {
             UploadStatusDto::Queued { place } => Self::Queued(place),
+            UploadStatusDto::Offered => Self::Offered,
             UploadStatusDto::InProgress => Self::InProgress,
             UploadStatusDto::Completed => Self::Completed,
             UploadStatusDto::Cancelled => Self::Cancelled,

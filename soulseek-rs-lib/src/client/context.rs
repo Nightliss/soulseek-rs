@@ -54,6 +54,8 @@ impl ClientContext {
             pending_peer_messages: HashMap::new(),
             uploads: HashMap::new(),
             retired_offers: Vec::new(),
+            upload_failures: HashMap::new(),
+            upload_backoff: HashMap::new(),
             active_uploads: HashMap::new(),
             pending_serves: HashMap::new(),
             brokered_uploads: HashMap::new(),

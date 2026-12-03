@@ -629,6 +629,10 @@ pub struct ClientContext {
     /// the tokens it may still be answered on.
     retired_offers: Vec<(String, u32)>,
     active_uploads: HashMap<u32, ActiveUpload>,
+    /// Consecutive failed served uploads per downloader; a completed one clears it.
+    upload_failures: HashMap<String, u32>,
+    /// Downloaders whose queued uploads are skipped until the instant.
+    upload_backoff: HashMap<String, Instant>,
     /// Upload tokens waiting for the downloader's address to be resolved.
     pending_serves: HashMap<String, Vec<u32>>,
     /// Uploads whose downloader we could not dial, keyed by the correlation
@@ -918,7 +922,7 @@ impl Client {
     }
 
     /// Every upload this session knows about: the ones streaming or finished,
-    /// followed by the peers still waiting for a slot, in the order they will
+    /// then those offered a slot, followed by the peers still waiting for a slot, in the order they will
     /// be served.
     #[must_use]
     pub fn uploads(&self) -> Vec<crate::types::UploadInfo> {
@@ -948,6 +952,7 @@ impl Client {
                         }
                     })
                     .collect();
+                all.extend(ctx.offered_uploads());
                 all.extend(ctx.queued_uploads());
                 all
             },

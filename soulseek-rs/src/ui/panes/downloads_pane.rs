@@ -163,7 +163,9 @@ pub fn render_downloads_pane(
 
     rows.extend(shown_uploads.iter().map(|upload| {
         let (status_icon, status_style) = match &upload.status {
-            UploadStatus::Queued(_) => (GLYPH_QUEUED, warning_style()),
+            UploadStatus::Queued(_) | UploadStatus::Offered => {
+                (GLYPH_QUEUED, warning_style())
+            }
             UploadStatus::InProgress => (GLYPH_ACTIVE, accent_style()),
             UploadStatus::Completed => (GLYPH_DONE, success_style()),
             UploadStatus::Cancelled => (GLYPH_FAILED, inactive_style()),
@@ -171,6 +173,7 @@ pub fn render_downloads_pane(
         };
         let progress_text = match &upload.status {
             UploadStatus::Queued(place) => format!("Queued #{place}"),
+            UploadStatus::Offered => "Offered".to_string(),
             UploadStatus::InProgress => {
                 let percent = if upload.size > 0 {
                     (upload.bytes_sent as f64 / upload.size as f64 * 100.0)
