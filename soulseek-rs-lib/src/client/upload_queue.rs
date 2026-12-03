@@ -39,6 +39,10 @@ const ACCEPTED_TIMEOUT: Duration = Duration::from_mins(2);
 /// of a daemon grows by a row per file served, forever.
 pub const FINISHED_UPLOADS_KEPT: usize = 200;
 
+/// Most uploads in flight to one peer, so a single downloader that queued a
+/// whole folder cannot take every slot and starve the rest.
+const MAX_UPLOADS_PER_PEER: usize = 2;
+
 /// A queued upload that has just been given a slot, ready to be offered to the
 /// peer that asked for it.
 #[derive(Debug, Clone)]
@@ -80,12 +84,17 @@ pub fn serve_order(queue: &[QueuedUpload]) -> Vec<usize> {
     order
 }
 
-/// Which entry to serve next, or `None` when nobody is waiting.
+/// Which entry to serve next among those `eligible` accepts, or `None` when
+/// nobody eligible is waiting.
 #[must_use]
-pub fn next_to_serve(queue: &[QueuedUpload]) -> Option<usize> {
+pub fn next_to_serve(
+    queue: &[QueuedUpload],
+    eligible: impl Fn(&QueuedUpload) -> bool,
+) -> Option<usize> {
     queue
         .iter()
         .enumerate()
+        .filter(|(_, job)| eligible(job))
         .min_by_key(|(_, job)| rank(job))
         .map(|(index, _)| index)
 }
@@ -197,7 +206,10 @@ impl ClientContext {
     ) -> (Option<PeerRegistry>, Vec<UploadOffer>) {
         let mut offers = Vec::new();
         while self.has_free_upload_slot() {
-            let Some(index) = next_to_serve(&self.upload_queue) else {
+            let Some(index) = next_to_serve(&self.upload_queue, |job| {
+                self.uploads_in_flight_to(&job.downloader)
+                    < MAX_UPLOADS_PER_PEER
+            }) else {
                 break;
             };
             let job = self.upload_queue.remove(index);
@@ -269,6 +281,21 @@ impl ClientContext {
                 .values()
                 .filter(|upload| {
                     matches!(upload.status, UploadStatus::InProgress)
+                })
+                .count()
+    }
+
+    fn uploads_in_flight_to(&self, downloader: &str) -> usize {
+        self.uploads
+            .values()
+            .filter(|job| job.downloader == downloader)
+            .count()
+            + self
+                .active_uploads
+                .values()
+                .filter(|upload| {
+                    upload.username == downloader
+                        && matches!(upload.status, UploadStatus::InProgress)
                 })
                 .count()
     }
@@ -589,13 +616,13 @@ mod tests {
 
     #[test]
     fn an_empty_queue_serves_nobody() {
-        assert_eq!(next_to_serve(&[]), None);
+        assert_eq!(next_to_serve(&[], |_| true), None);
     }
 
     #[test]
     fn equals_are_served_in_the_order_they_asked() {
         let queue = [queued("amy", false, 1), queued("bob", false, 2)];
-        assert_eq!(next_to_serve(&queue), Some(0));
+        assert_eq!(next_to_serve(&queue, |_| true), Some(0));
         assert_eq!(serve_order(&queue), [0, 1]);
     }
 
@@ -606,7 +633,7 @@ mod tests {
             queued("late_donor", true, 2),
         ];
         assert_eq!(
-            next_to_serve(&queue),
+            next_to_serve(&queue, |_| true),
             Some(1),
             "the donor jumps the plain user who was already waiting"
         );
@@ -1005,6 +1032,29 @@ mod context_tests {
 
         ctx.upload_slots = 1;
         assert_eq!(offered(&mut ctx, &mut token), ["a"]);
+    }
+
+    #[test]
+    fn one_peer_holds_at_most_its_cap_while_slots_stay_free() {
+        let (mut ctx, mut token) = context(5);
+        for i in 0..6 {
+            ask(&mut ctx, "amy", &format!("{i}.mp3"));
+        }
+
+        assert_eq!(offered(&mut ctx, &mut token), ["amy", "amy"]);
+        assert!(ctx.has_free_upload_slot());
+        assert!(offered(&mut ctx, &mut token).is_empty());
+    }
+
+    #[test]
+    fn another_peer_is_served_alongside_a_capped_one() {
+        let (mut ctx, mut token) = context(5);
+        for i in 0..4 {
+            ask(&mut ctx, "amy", &format!("{i}.mp3"));
+        }
+        ask(&mut ctx, "bob", "b.mp3");
+
+        assert_eq!(offered(&mut ctx, &mut token), ["amy", "amy", "bob"]);
     }
 
     #[test]
