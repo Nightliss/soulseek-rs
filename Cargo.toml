@@ -15,6 +15,12 @@ homepage = "https://re-invention.nl/soulseek-rs/"
 # roughly twice the size of the macOS ones purely because of debug symbols.
 # Doing it here rather than in the workflow covers every target at once,
 # including `cargo install`.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 strip = true
 
